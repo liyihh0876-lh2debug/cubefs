@@ -739,7 +739,18 @@ func (dp *DataPartition) IsExistReplicaWithNodeId(addr string, nodeID uint64) bo
 	return false
 }
 
+// isSnapshotLazyLoad reports whether the snapshot should be built on demand
+// instead of being refreshed by the ticker of statusUpdateScheduler.
+func (dp *DataPartition) isSnapshotLazyLoad() bool {
+	return dp.dataNode != nil && atomic.LoadInt32(&dp.dataNode.snapshotLazyLoad) == 1
+}
+
 func (dp *DataPartition) ReloadSnapshot() {
+	if dp.isSnapshotLazyLoad() {
+		// Nothing to refresh, SnapShot() builds its own result on demand.
+		return
+	}
+
 	files, err := dp.extentStore.SnapShot()
 	if err != nil {
 		log.LogErrorf("ReloadSnapshot err %v", err)
@@ -756,10 +767,32 @@ func (dp *DataPartition) ReloadSnapshot() {
 
 // Snapshot returns the snapshot of the data partition.
 func (dp *DataPartition) SnapShot() (files []*proto.File) {
-	dp.snapshotMutex.RLock()
-	defer dp.snapshotMutex.RUnlock()
+	if dp.isSnapshotLazyLoad() {
+		files, err := dp.extentStore.SnapShot()
+		if err != nil {
+			log.LogErrorf("action[SnapShot] build snapshot of dp(%v) err %v", dp.partitionID, err)
+			// A nil snapshot is taken as a failed load response by master, so an
+			// empty slice is returned to keep the partition observable.
+			return make([]*proto.File, 0)
+		}
+		return files
+	}
 
-	return dp.snapshot
+	dp.snapshotMutex.RLock()
+	files = dp.snapshot
+	dp.snapshotMutex.RUnlock()
+	if len(files) != 0 {
+		return files
+	}
+
+	// The cache is empty, which happens on the first report after startup or
+	// after switching back from the lazy mode. Build it right now instead of
+	// waiting for the next round of the ticker.
+	dp.ReloadSnapshot()
+	dp.snapshotMutex.RLock()
+	files = dp.snapshot
+	dp.snapshotMutex.RUnlock()
+	return files
 }
 
 // Stop close the store and the raft store.

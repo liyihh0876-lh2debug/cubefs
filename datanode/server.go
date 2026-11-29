@@ -104,6 +104,12 @@ const (
 	 */
 	CfgMetricsDegrade = "metricsDegrade" // int
 
+	// CfgSnapshotLazyLoad controls how the data partition snapshot reported to
+	// master is produced. When it is true, the snapshot is built on demand from
+	// extent store instead of being rebuilt by a background ticker every 5
+	// minutes, which saves the resident memory held by cached snapshots.
+	CfgSnapshotLazyLoad = "snapshotLazyLoad" // bool
+
 	CfgDiskRdonlySpace = "diskRdonlySpace" // int
 	// smux Config
 	ConfigKeyEnableSmuxClient  = "enableSmuxConnPool" // bool
@@ -197,6 +203,10 @@ type DataNode struct {
 	metricsDegrade int64
 	metricsCnt     uint64
 	volUpdating    sync.Map // map[string]*verOp2Phase
+
+	// snapshotLazyLoad is read by every data partition while reporting snapshot,
+	// so it is accessed atomically and can be toggled at runtime.
+	snapshotLazyLoad int32
 
 	control common.Control
 
@@ -454,6 +464,10 @@ func (s *DataNode) parseConfig(cfg *config.Config) (err error) {
 		s.zoneName = DefaultZoneName
 	}
 	s.metricsDegrade = cfg.GetInt64(CfgMetricsDegrade)
+	if cfg.GetBool(CfgSnapshotLazyLoad) {
+		atomic.StoreInt32(&s.snapshotLazyLoad, 1)
+	}
+	log.LogInfof("parseConfig: snapshotLazyLoad %v", atomic.LoadInt32(&s.snapshotLazyLoad) == 1)
 
 	s.serviceIDKey = cfg.GetString(ConfigServiceIDKey)
 
@@ -949,6 +963,8 @@ func (s *DataNode) registerHandler() {
 	http.HandleFunc("/getSmuxPoolStat", s.getSmuxPoolStat())
 	http.HandleFunc("/setMetricsDegrade", s.setMetricsDegrade)
 	http.HandleFunc("/getMetricsDegrade", s.getMetricsDegrade)
+	http.HandleFunc("/setSnapshotLazyLoad", s.setSnapshotLazyLoad)
+	http.HandleFunc("/getSnapshotLazyLoad", s.getSnapshotLazyLoad)
 	http.HandleFunc("/qosEnable", s.setQosEnable())
 	http.HandleFunc("/genClusterVersionFile", s.genClusterVersionFile)
 	http.HandleFunc("/setDiskBad", s.setDiskBadAPI)

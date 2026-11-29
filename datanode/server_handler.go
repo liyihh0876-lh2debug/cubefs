@@ -451,6 +451,44 @@ func (s *DataNode) getMetricsDegrade(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(fmt.Sprintf("%v\n", atomic.LoadInt64(&s.metricsDegrade))))
 }
 
+// setSnapshotLazyLoad toggles how the snapshot reported to master is produced.
+// Switching it on drops the cached snapshot of every partition at once, which
+// is the only way to release the memory already held by them. The slice field
+// is set to nil instead of being returned to the shared pool on purpose: a
+// caller that already got the slice header keeps a valid reference, while
+// returning the objects to the pool may race with the other partitions.
+func (s *DataNode) setSnapshotLazyLoad(w http.ResponseWriter, r *http.Request) {
+	var enable common.Bool
+	if err := parseArgs(r, enable.Enable().
+		OnError(func() error {
+			w.Write([]byte("Set snapshot lazy load parse failed\n"))
+			return nil
+		}).
+		OnValue(func() error {
+			if enable.V {
+				atomic.StoreInt32(&s.snapshotLazyLoad, 1)
+				s.space.RangePartitions(func(dp *DataPartition, _ string) bool {
+					dp.snapshotMutex.Lock()
+					dp.snapshot = nil
+					dp.snapshotMutex.Unlock()
+					return true
+				}, "")
+			} else {
+				atomic.StoreInt32(&s.snapshotLazyLoad, 0)
+			}
+			log.LogWarnf("action[setSnapshotLazyLoad] snapshotLazyLoad changed to %v", enable.V)
+			w.Write([]byte(fmt.Sprintf("Set snapshot lazy load to %v successfully\n", enable.V)))
+			return nil
+		})); err != nil {
+		w.Write([]byte(err.Error()))
+		return
+	}
+}
+
+func (s *DataNode) getSnapshotLazyLoad(w http.ResponseWriter, r *http.Request) {
+	w.Write([]byte(fmt.Sprintf("%v\n", atomic.LoadInt32(&s.snapshotLazyLoad) == 1)))
+}
+
 func (s *DataNode) genClusterVersionFile(w http.ResponseWriter, r *http.Request) {
 	paths := make([]string, 0)
 	s.space.RangePartitions(func(partition *DataPartition, testID string) bool {
